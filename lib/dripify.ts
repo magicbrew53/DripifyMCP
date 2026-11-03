@@ -2,7 +2,10 @@
 // Docs: https://api.dripify.com/  —  base https://api.dripify.com/v1/open-api, header X-Api-Key.
 // Limits per key: 60 requests/minute, 5,000/day. Cursor pagination (nextCursor → cursor), limit 1–100.
 //
-// One Dripify account, one key: DRIPIFY_API_KEY. The key never leaves the server.
+// Several Dripify accounts, one key each (each key is one person's LinkedIn):
+//   DRIPIFY_ACCOUNTS = {"james": "<key>", "laurent": "<key>"}
+// Fallback for a single account: DRIPIFY_API_KEY (+ optional DRIPIFY_ACCOUNT_LABEL as its name).
+// Every API function takes the account name first. Keys never leave the server.
 
 const BASE = "https://api.dripify.com/v1/open-api";
 
@@ -17,20 +20,45 @@ export class DripifyError extends Error {
   }
 }
 
-export function apiKey(): string {
-  const k = (process.env.DRIPIFY_API_KEY ?? "").trim();
-  if (!k) throw new Error("DRIPIFY_API_KEY is not set on the server.");
-  return k;
+export function accounts(): Record<string, string> {
+  const out: Record<string, string> = {};
+  const raw = (process.env.DRIPIFY_ACCOUNTS ?? "").trim();
+  if (raw) {
+    let obj: unknown;
+    try { obj = JSON.parse(raw); } catch { throw new Error('DRIPIFY_ACCOUNTS is not valid JSON (expected {"name": "api key", ...})'); }
+    for (const [k, v] of Object.entries(obj as Record<string, unknown>)) if (typeof v === "string" && v.trim()) out[k.trim().toLowerCase()] = v.trim();
+  }
+  const single = (process.env.DRIPIFY_API_KEY ?? "").trim();
+  if (single) {
+    const name = ((process.env.DRIPIFY_ACCOUNT_LABEL ?? "").trim() || "default").toLowerCase();
+    if (!out[name]) out[name] = single;
+  }
+  return out;
 }
-export const accountLabel = () => (process.env.DRIPIFY_ACCOUNT_LABEL ?? "").trim() || null;
+export const accountNames = (): string[] => Object.keys(accounts()).sort();
+
+/** Resolve an optional account argument: required when several accounts are configured, implied when there is one. */
+export function resolveAccount(account?: string): string {
+  const names = accountNames();
+  if (!names.length) throw new Error("No Dripify key configured (set DRIPIFY_ACCOUNTS or DRIPIFY_API_KEY).");
+  if (!account || !account.trim()) {
+    if (names.length === 1) return names[0];
+    throw new Error(`Several Dripify accounts are configured — pass account (one of: ${names.join(", ")}).`);
+  }
+  const a = account.trim().toLowerCase();
+  if (!names.includes(a)) throw new Error(`Unknown Dripify account '${account}'. Configured: ${names.join(", ")}`);
+  return a;
+}
+function keyFor(account: string): string { return accounts()[resolveAccount(account)]; }
 
 /** Per-process counters so a tool can report how often it had to wait. Reset by resetRateLimitWaits(). */
 export const rateLimitWaits = { count: 0, ms: 0 };
 export const resetRateLimitWaits = () => { rateLimitWaits.count = 0; rateLimitWaits.ms = 0; };
-/** Last seen X-RateLimit-Remaining (per process; indicative only). */
-export const rateLimitState: { remaining: number | null; limit: number | null } = { remaining: null, limit: null };
+/** Last seen X-RateLimit-Remaining per account (per process; indicative only). */
+export const rateLimitState: Record<string, { remaining: number | null; limit: number | null }> = {};
 
 export async function call<T>(
+  account: string,
   method: "GET" | "POST" | "PUT" | "DELETE",
   path: string,
   opts: { query?: Record<string, string | number | boolean | undefined>; body?: unknown } = {},
@@ -40,14 +68,15 @@ export async function call<T>(
   for (const [k, v] of Object.entries(opts.query ?? {})) if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, String(v));
   const res = await fetch(url, {
     method,
-    headers: { "X-Api-Key": apiKey(), "Content-Type": "application/json", Accept: "application/json" },
+    headers: { "X-Api-Key": keyFor(account), "Content-Type": "application/json", Accept: "application/json" },
     body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
     cache: "no-store",
   });
   const rem = Number(res.headers.get("x-ratelimit-remaining") ?? "");
   const lim = Number(res.headers.get("x-ratelimit-limit") ?? "");
-  if (Number.isFinite(rem) && res.headers.has("x-ratelimit-remaining")) rateLimitState.remaining = rem;
-  if (Number.isFinite(lim) && res.headers.has("x-ratelimit-limit")) rateLimitState.limit = lim;
+  const st = (rateLimitState[account] ??= { remaining: null, limit: null });
+  if (Number.isFinite(rem) && res.headers.has("x-ratelimit-remaining")) st.remaining = rem;
+  if (Number.isFinite(lim) && res.headers.has("x-ratelimit-limit")) st.limit = lim;
   const text = await res.text();
   if (!res.ok) {
     const ra = Number(res.headers.get("retry-after") ?? "");
@@ -57,7 +86,7 @@ export async function call<T>(
       const waitMs = Math.min(Math.max((retryAfter ?? 5) * 1000 + 500, 1000), 30000);
       rateLimitWaits.count++; rateLimitWaits.ms += waitMs;
       await new Promise((r) => setTimeout(r, waitMs));
-      return call<T>(method, path, opts, attempt + 1);
+      return call<T>(account, method, path, opts, attempt + 1);
     }
     throw new DripifyError(res.status, text, path, retryAfter);
   }
@@ -95,42 +124,42 @@ const lim = (n: number | undefined, d = 25) => Math.min(Math.max(n ?? d, 1), 100
 const e = encodeURIComponent;
 
 // Leads
-export const listLeads = (q: { campaignId?: string; leadListId?: string; status?: string; tagId?: string; cursor?: string; limit?: number }) =>
-  call<Page<LeadListItem>>("GET", "/leads", { query: { ...q, limit: lim(q.limit, 100) } });
-export const getLead = (id: string) => call<Lead>("GET", `/leads/${e(id)}`);
-export const searchLeads = (body: { email?: string; linkedinUrl?: string }) => call<Lead[] | Page<Lead>>("POST", "/leads/search", { body });
-export const getActivity = (id: string, cursor?: string, limit = 25) =>
-  call<Page<{ leadInUserId?: string; campaignId?: string; campaignName?: string; sequenceEventType?: string; error?: string; createdAt?: string }>>("GET", `/leads/${e(id)}/activity`, { query: { cursor, limit } });
-export const getConversation = (leadId: string) => call<Conversation>("GET", `/leads/${e(leadId)}/conversation`);
-export const listMessages = (conversationId: string, cursor?: string) => call<Page<Message>>("GET", `/conversations/${e(conversationId)}/messages`, { query: { cursor } });
-export const sendMessage = (leadId: string, message: string) => call<{ eventId?: string }>("POST", `/leads/${e(leadId)}/messages`, { body: { message } });
-export const blacklistLead = (leadId: string, on: boolean) => call<unknown>(on ? "PUT" : "DELETE", `/leads/${e(leadId)}/blacklist`);
-export const resumeLead = (leadId: string) => call<unknown>("POST", `/leads/${e(leadId)}/resume`);
+export const listLeads = (a: string, q: { campaignId?: string; leadListId?: string; status?: string; tagId?: string; cursor?: string; limit?: number }) =>
+  call<Page<LeadListItem>>(a, "GET", "/leads", { query: { ...q, limit: lim(q.limit, 100) } });
+export const getLead = (a: string, id: string) => call<Lead>(a, "GET", `/leads/${e(id)}`);
+export const searchLeads = (a: string, body: { email?: string; linkedinUrl?: string }) => call<Lead[] | Page<Lead>>(a, "POST", "/leads/search", { body });
+export const getActivity = (a: string, id: string, cursor?: string, limit = 25) =>
+  call<Page<{ leadInUserId?: string; campaignId?: string; campaignName?: string; sequenceEventType?: string; error?: string; createdAt?: string }>>(a, "GET", `/leads/${e(id)}/activity`, { query: { cursor, limit } });
+export const getConversation = (a: string, leadId: string) => call<Conversation>(a, "GET", `/leads/${e(leadId)}/conversation`);
+export const listMessages = (a: string, conversationId: string, cursor?: string) => call<Page<Message>>(a, "GET", `/conversations/${e(conversationId)}/messages`, { query: { cursor } });
+export const sendMessage = (a: string, leadId: string, message: string) => call<{ eventId?: string }>(a, "POST", `/leads/${e(leadId)}/messages`, { body: { message } });
+export const blacklistLead = (a: string, leadId: string, on: boolean) => call<unknown>(a, on ? "PUT" : "DELETE", `/leads/${e(leadId)}/blacklist`);
+export const resumeLead = (a: string, leadId: string) => call<unknown>(a, "POST", `/leads/${e(leadId)}/resume`);
 
 // Custom fields
-export const listCustomFields = () => call<Array<{ id: string; name: string }> | Page<{ id: string; name: string }>>("GET", "/custom-lead-fields");
-export const setCustomField = (leadId: string, fieldId: string, value: string) => call<unknown>("PUT", `/leads/${e(leadId)}/custom-fields/${e(fieldId)}`, { body: { value } });
-export const clearCustomField = (leadId: string, fieldId: string) => call<unknown>("DELETE", `/leads/${e(leadId)}/custom-fields/${e(fieldId)}`);
+export const listCustomFields = (a: string) => call<Array<{ id: string; name: string }> | Page<{ id: string; name: string }>>(a, "GET", "/custom-lead-fields");
+export const setCustomField = (a: string, leadId: string, fieldId: string, value: string) => call<unknown>(a, "PUT", `/leads/${e(leadId)}/custom-fields/${e(fieldId)}`, { body: { value } });
+export const clearCustomField = (a: string, leadId: string, fieldId: string) => call<unknown>(a, "DELETE", `/leads/${e(leadId)}/custom-fields/${e(fieldId)}`);
 
 // Tags
-export const listTags = (cursor?: string) => call<Page<{ id: string; name: string; colorId?: number }>>("GET", "/tags", { query: { cursor, limit: 100 } });
-export const createTag = (name: string) => call<{ id: string; name: string }>("POST", "/tags", { body: { name } });
-export const tagLeads = (leadIds: string[], addTagIds: string[]) => call<unknown>("PUT", "/leads/tags", { body: { leadInUserIds: leadIds, addTagIds } });
-export const untagLeads = (leadIds: string[], removeTagIds: string[]) => call<unknown>("DELETE", "/leads/tags", { body: { leadInUserIds: leadIds, removeTagIds } });
+export const listTags = (a: string, cursor?: string) => call<Page<{ id: string; name: string; colorId?: number }>>(a, "GET", "/tags", { query: { cursor, limit: 100 } });
+export const createTag = (a: string, name: string) => call<{ id: string; name: string }>(a, "POST", "/tags", { body: { name } });
+export const tagLeads = (a: string, leadIds: string[], addTagIds: string[]) => call<unknown>(a, "PUT", "/leads/tags", { body: { leadInUserIds: leadIds, addTagIds } });
+export const untagLeads = (a: string, leadIds: string[], removeTagIds: string[]) => call<unknown>(a, "DELETE", "/leads/tags", { body: { leadInUserIds: leadIds, removeTagIds } });
 
 // Campaigns and lead lists
-export const listCampaigns = (cursor?: string) => call<Page<{ id: string; name: string; status?: string; locked?: boolean; createdAt?: string }>>("GET", "/campaigns", { query: { cursor, limit: 100 } });
-export const campaignStats = (id: string) => call<Record<string, unknown>>("GET", `/campaigns/${e(id)}/statistics`);
-export const listLeadLists = (campaignId: string, cursor?: string, limit?: number) => call<Page<LeadList>>("GET", `/campaigns/${e(campaignId)}/lead-lists`, { query: { cursor, limit: lim(limit, 100) } });
-export const addLeadsToCampaign = (campaignId: string, leads: NewLead[], name?: string) =>
-  call<{ leadList?: LeadList; acceptedCount?: number; duplicateCount?: number }>("POST", `/campaigns/${e(campaignId)}/leads`, { body: { ...(name ? { name } : {}), leads } });
-export const addLeadsToList = (leadListId: string, leads: NewLead[]) =>
-  call<{ leadList?: LeadList; submittedCount?: number; duplicateWithinRequestCount?: number }>("POST", `/lead-lists/${e(leadListId)}/leads`, { body: { leads } });
+export const listCampaigns = (a: string, cursor?: string) => call<Page<{ id: string; name: string; status?: string; locked?: boolean; createdAt?: string }>>(a, "GET", "/campaigns", { query: { cursor, limit: 100 } });
+export const campaignStats = (a: string, id: string) => call<Record<string, unknown>>(a, "GET", `/campaigns/${e(id)}/statistics`);
+export const listLeadLists = (a: string, campaignId: string, cursor?: string, limit?: number) => call<Page<LeadList>>(a, "GET", `/campaigns/${e(campaignId)}/lead-lists`, { query: { cursor, limit: lim(limit, 100) } });
+export const addLeadsToCampaign = (a: string, campaignId: string, leads: NewLead[], name?: string) =>
+  call<{ leadList?: LeadList; acceptedCount?: number; duplicateCount?: number }>(a, "POST", `/campaigns/${e(campaignId)}/leads`, { body: { ...(name ? { name } : {}), leads } });
+export const addLeadsToList = (a: string, leadListId: string, leads: NewLead[]) =>
+  call<{ leadList?: LeadList; submittedCount?: number; duplicateWithinRequestCount?: number }>(a, "POST", `/lead-lists/${e(leadListId)}/leads`, { body: { leads } });
 
 // Teams
-export const listTeams = (cursor?: string) => call<Page<{ id: string; name: string; membersCount?: number; callerRole?: string; statistics?: Record<string, unknown> }>>("GET", "/teams", { query: { cursor, limit: 100 } });
-export const listTeamMembers = (teamId: string, cursor?: string) =>
-  call<Page<{ userId: string; firstName?: string; lastName?: string; role?: string; lastActiveAt?: string; statistics?: Record<string, unknown> }>>("GET", `/teams/${e(teamId)}/members`, { query: { cursor, limit: 100 } });
+export const listTeams = (a: string, cursor?: string) => call<Page<{ id: string; name: string; membersCount?: number; callerRole?: string; statistics?: Record<string, unknown> }>>(a, "GET", "/teams", { query: { cursor, limit: 100 } });
+export const listTeamMembers = (a: string, teamId: string, cursor?: string) =>
+  call<Page<{ userId: string; firstName?: string; lastName?: string; role?: string; lastActiveAt?: string; statistics?: Record<string, unknown> }>>(a, "GET", `/teams/${e(teamId)}/members`, { query: { cursor, limit: 100 } });
 
 export const fullName = (l: { firstName?: string | null; lastName?: string | null }) => [l.firstName, l.lastName].filter(Boolean).join(" ").trim() || null;
 export const isLeadDirection = (d?: string) => !!d && /lead|in(bound|coming)|received/i.test(d);
