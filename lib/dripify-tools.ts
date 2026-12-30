@@ -280,15 +280,15 @@ export function registerDripifyTools(server: ServerLike) {
   // ---------- Campaigns and lead lists ----------
   server.registerTool(
     "list_campaigns",
-    { title: "Campaigns", description: "Campaigns (id, name, status). With `with_stats`, each campaign's statistics (total and contacted leads, status breakdown, acceptance rate, reply rate). Read-only.", inputSchema: z.object({ account: accountArg(), with_stats: z.boolean().default(false) }) },
+    { title: "Campaigns", description: "Campaigns (id, name, status). With `with_stats`, each campaign's statistics (total and contacted leads, status breakdown, acceptance rate, reply rate). Read-only.", inputSchema: z.object({ account: accountArg(), with_stats: z.boolean().default(false), team_member_id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).optional().describe("Show this team member's campaigns instead (user_id from list_team_members). Works only with a team OWNER's or MANAGER's key.") }) },
     async (args) => {
       try {
         const out: unknown[] = []; let cursor: string | undefined;
         do {
-          const r = await listCampaigns(A(args), cursor);
+          const r = await listCampaigns(A(args), cursor, args.team_member_id);
           for (const c of r.items ?? []) {
             let stats: unknown = undefined;
-            if (args.with_stats) { try { stats = await campaignStats(A(args), c.id); } catch (err) { stats = { error: err instanceof Error ? err.message : String(err) }; } }
+            if (args.with_stats) { try { stats = await campaignStats(A(args), c.id, args.team_member_id); } catch (err) { stats = { error: err instanceof Error ? err.message : String(err) }; } }
             out.push({ id: c.id, name: c.name, status: c.status ?? null, locked: c.locked ?? null, created_at: c.createdAt ?? null, ...(stats !== undefined ? { stats } : {}) });
           }
           cursor = r.nextCursor ?? undefined;

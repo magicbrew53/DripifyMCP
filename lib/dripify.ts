@@ -61,14 +61,14 @@ export async function call<T>(
   account: string,
   method: "GET" | "POST" | "PUT" | "DELETE",
   path: string,
-  opts: { query?: Record<string, string | number | boolean | undefined>; body?: unknown } = {},
+  opts: { query?: Record<string, string | number | boolean | undefined>; body?: unknown; /** A team member to act for (X-User-Id). Needs a team Owner's or Manager's key. */ actAs?: string } = {},
   attempt = 0,
 ): Promise<T> {
   const url = new URL(BASE + path);
   for (const [k, v] of Object.entries(opts.query ?? {})) if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, String(v));
   const res = await fetch(url, {
     method,
-    headers: { "X-Api-Key": keyFor(account), "Content-Type": "application/json", Accept: "application/json" },
+    headers: { "X-Api-Key": keyFor(account), "Content-Type": "application/json", Accept: "application/json", ...(opts.actAs ? { "X-User-Id": opts.actAs } : {}) },
     body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
     cache: "no-store",
   });
@@ -148,8 +148,8 @@ export const tagLeads = (a: string, leadIds: string[], addTagIds: string[]) => c
 export const untagLeads = (a: string, leadIds: string[], removeTagIds: string[]) => call<unknown>(a, "DELETE", "/leads/tags", { body: { leadInUserIds: leadIds, removeTagIds } });
 
 // Campaigns and lead lists
-export const listCampaigns = (a: string, cursor?: string) => call<Page<{ id: string; name: string; status?: string; locked?: boolean; createdAt?: string }>>(a, "GET", "/campaigns", { query: { cursor, limit: 100 } });
-export const campaignStats = (a: string, id: string) => call<Record<string, unknown>>(a, "GET", `/campaigns/${e(id)}/statistics`);
+export const listCampaigns = (a: string, cursor?: string, actAs?: string) => call<Page<{ id: string; name: string; status?: string; locked?: boolean; createdAt?: string }>>(a, "GET", "/campaigns", { query: { cursor, limit: 100 }, actAs });
+export const campaignStats = (a: string, id: string, actAs?: string) => call<Record<string, unknown>>(a, "GET", `/campaigns/${e(id)}/statistics`, { actAs });
 export const listLeadLists = (a: string, campaignId: string, cursor?: string, limit?: number) => call<Page<LeadList>>(a, "GET", `/campaigns/${e(campaignId)}/lead-lists`, { query: { cursor, limit: lim(limit, 100) } });
 export const addLeadsToCampaign = (a: string, campaignId: string, leads: NewLead[], name?: string) =>
   call<{ leadList?: LeadList; acceptedCount?: number; duplicateCount?: number }>(a, "POST", `/campaigns/${e(campaignId)}/leads`, { body: { ...(name ? { name } : {}), leads } });
